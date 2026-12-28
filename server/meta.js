@@ -1,8 +1,12 @@
-export const PROXY_VERSION = '2.11.6';
+export const PROXY_VERSION = '2.12.0';
 export const PROXY_SERVER_NAME = 'Gospel-Lyrics-Proxy-Engine';
 export const EXTRACTION_ENGINE_NAME = 'GLX Extraction Engine';
 export const EXTRACTION_ENGINE_VERSION = '3.1.0';
 export const GLX_CAPABILITIES = [
+    'lrc-timed-lyrics',
+    'player-text-mode',
+    'recording-duration-match',
+    'coalesced-requests',
     'dual-dom-parser',
     'parse5-browser-tree',
     'htmlparser2-tolerant-tree',

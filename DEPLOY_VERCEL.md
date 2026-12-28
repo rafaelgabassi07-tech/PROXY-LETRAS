@@ -1,4 +1,4 @@
-# Deploy no Vercel — Proxy 2.11.6
+# Deploy no Vercel — Proxy 2.12.0
 
 ## Estrutura
 
@@ -26,7 +26,7 @@ A versão 2.11.6 usa o namespace `search-v12-artwork-fast`. Isso invalida automa
 
 ## Smoke tests pós-deploy
 
-1. `GET /api/health` → HTTP 200, versão `2.11.6`, `activeProviders` contendo `database`, `lrclib`, `vagalume`.
+1. `GET /api/health` → HTTP 200, versão `2.12.0`, `activeProviders` contendo `database`, `lrclib`, `vagalume`.
 2. Pesquise **nome de música** em `POST /api/proxy/lyrics/search`. O caminho normal deve mostrar `providersUsed:["lrclib"]` quando houver candidato forte.
 3. Pesquise **nome de artista**. Deve retornar músicas sem exigir página/slug adivinhado.
 4. Pesquise um **trecho claro de 5+ palavras**. O Vagalume deve aparecer primeiro em `providersUsed`.

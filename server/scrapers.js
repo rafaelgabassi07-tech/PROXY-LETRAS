@@ -1,3 +1,4 @@
+import { recordingInfo, stripCues } from './recording.js';
 import { load } from 'cheerio';
 import { extractLyricsAdvanced, normalizeLyricsText, EXTRACTION_ENGINE_NAME, EXTRACTION_ENGINE_VERSION, } from './extractionEngine.js';
 import { PROXY_VERSION } from './meta.js';
@@ -227,6 +228,7 @@ async function fetchText(rawUrl, timeoutMs, headers = {}, allowedHosts) {
                 });
                 if (!RETRYABLE_STATUS.has(response.status) || attempt === 2)
                     break;
+                await response.body?.cancel().catch(() => {});
                 const delay = Math.min(retryDelay(attempt, response.headers.get('retry-after')), Math.max(0, remainingMs() - 200));
                 if (delay > 0) await sleep(delay);
             }
@@ -241,6 +243,7 @@ async function fetchText(rawUrl, timeoutMs, headers = {}, allowedHosts) {
         if (!response)
             throw lastError instanceof Error ? lastError : new Error(`Falha HTTP após ${attempts} tentativas`);
         if (response.status >= 300 && response.status < 400) {
+            await response.body?.cancel().catch(() => {});
             const location = response.headers.get('location');
             if (!location)
                 throw new Error(`Redirecionamento HTTP ${response.status} sem destino`);
@@ -248,8 +251,10 @@ async function fetchText(rawUrl, timeoutMs, headers = {}, allowedHosts) {
             if (remainingMs() < 250) throw new Error('Tempo limite excedido durante redirecionamento');
             continue;
         }
-        if (!response.ok)
-            throw new Error(`HTTP ${response.status}`);
+        if (!response.ok) {
+            await response.body?.cancel().catch(() => {});
+            throw new Error('HTTP ' + response.status);
+        }
         const contentType = (response.headers.get('content-type') || '').toLowerCase();
         if (contentType && !contentType.includes('html') && !contentType.includes('text/') && !contentType.includes('json')) {
             throw new Error(`Tipo de conteúdo não suportado: ${contentType.split(';')[0]}`);
@@ -422,12 +427,6 @@ function parseProviderSearchHtml(html, baseUrl, query, source, limit) {
     return results.sort((a, b) => b.score - a.score).slice(0, limit);
 }
 
-function plainFromSyncedLyrics(raw) {
-    return normalizeLyricsText(String(raw || '')
-        .split(/\r?\n/)
-        .map(line => line.replace(/^\s*(?:\[[0-9]{1,3}:[0-9]{2}(?:[.:][0-9]{1,3})?\])+\s*/, ''))
-        .join('\n'));
-}
 function mapLrclibRecord(doc, query, index = 0, baseUrl = 'https://lrclib.net') {
     const providerRef = String(doc?.id ?? '').trim();
     const title = String(doc?.trackName || doc?.name || '').trim();
@@ -435,8 +434,9 @@ function mapLrclibRecord(doc, query, index = 0, baseUrl = 'https://lrclib.net') 
     if (!providerRef || !title || !artist || doc?.instrumental === true)
         return null;
     const plainLyrics = String(doc?.plainLyrics || '').trim();
-    const syncedLyrics = String(doc?.syncedLyrics || '').trim();
-    const lyrics = plainLyrics || plainFromSyncedLyrics(syncedLyrics);
+    const { hasSyncedLyrics, durationMs, syncedLyrics } = recordingInfo(doc);
+    const lyrics = plainLyrics || normalizeLyricsText(stripCues(syncedLyrics));
+    if (!lyrics) return null;
     const normalizedQuery = normalizeSearchText(query);
     const normalizedTitle = normalizeSearchText(title);
     const normalizedArtist = normalizeSearchText(artist);
@@ -446,6 +446,7 @@ function mapLrclibRecord(doc, query, index = 0, baseUrl = 'https://lrclib.net') 
     const artistContains = normalizedQuery && (normalizedArtist.includes(normalizedQuery) || normalizedQuery.includes(normalizedArtist));
     const relevanceBonus = exactTitle ? 32 : exactArtist ? 26 : titleContains ? 18 : artistContains ? 14 : 0;
     return {
+        hasSyncedLyrics, durationMs,
         id: `lrclib-${providerRef}`,
         title,
         artist,
@@ -457,7 +458,7 @@ function mapLrclibRecord(doc, query, index = 0, baseUrl = 'https://lrclib.net') 
         score: 82 - Math.min(index, 20) + relevanceBonus + (lyrics ? 4 : 0),
     };
 }
-export async function searchLrclib(baseUrl, query, artist, title, limit, timeoutMs) {
+export async function searchLrclib(baseUrl, query, artist, title, limit, timeoutMs, player = false) {
     const normalizedBase = baseUrl.replace(/\/+$/, '');
     const baseHost = new URL(normalizedBase).hostname;
     const url = new URL('/api/search', normalizedBase);
@@ -486,10 +487,10 @@ export async function searchLrclib(baseUrl, query, artist, title, limit, timeout
     if (!Array.isArray(data))
         throw new Error('LRCLIB INVALID_JSON');
     return data
-        .slice(0, Math.max(1, Math.min(limit * 2, 20)))
+        .slice(0, player ? 32 : Math.max(1, Math.min(limit * 2, 20)))
         .map((doc, index) => mapLrclibRecord(doc, cleanTitle || cleanQuery || cleanArtist, index, normalizedBase))
         .filter(Boolean)
-        .slice(0, limit);
+        .slice(0, player ? 32 : limit);
 }
 
 export async function searchVagalumeExcerpt(apiBaseUrl, webBaseUrl, query, limit, timeoutMs) {
@@ -980,7 +981,10 @@ export async function fetchLrclibSong(baseUrl, providerRef, artist, title, timeo
     }
     if (!doc || doc?.instrumental === true)
         return null;
-    const fullLyrics = normalizeLyricsText(String(doc?.plainLyrics || '').trim()) || plainFromSyncedLyrics(doc?.syncedLyrics || '');
+    if (/^\d+$/.test(id) && String(doc.id) !== id) return null;
+    const timing = recordingInfo(doc);
+    const fullLyrics = normalizeLyricsText(String(doc?.plainLyrics || '').trim()) ||
+        normalizeLyricsText(stripCues(timing.syncedLyrics));
     if (!fullLyrics)
         return null;
     const resolvedId = String(doc?.id ?? id).trim();
@@ -996,6 +1000,7 @@ export async function fetchLrclibSong(baseUrl, providerRef, artist, title, timeo
         artist: resolvedArtist,
         album: String(doc?.albumName || '').trim() || undefined,
         fullLyrics,
+        ...timing,
         source: 'lrclib',
         sourceUrl: resolvedId ? `${normalizedBase}/api/get/${encodeURIComponent(resolvedId)}` : undefined,
         extractionMethod: 'api',

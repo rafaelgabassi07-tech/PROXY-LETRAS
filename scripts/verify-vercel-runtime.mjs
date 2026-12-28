@@ -48,7 +48,8 @@ else if (!String(searchRewrite.destination || '').startsWith('/api/index?__glx_p
 if ('functions' in config) failures.push('No manual functions map');
 
 const pkg = JSON.parse(fs.readFileSync(path.join(root,'package.json'),'utf8'));
-if (pkg.version !== '2.11.6') failures.push(`Expected 2.11.6, got ${pkg.version}`);
+const metaVersion = fs.readFileSync(path.join(root,'server/meta.js'),'utf8').match(/PROXY_VERSION\s*=\s*['"]([^'"]+)/)?.[1];
+if (pkg.version !== metaVersion) failures.push('package.json and server/meta.js versions disagree');
 if (pkg.scripts?.build) failures.push('package.json must not run a destructive build script');
 if (!fs.existsSync(path.join(root,'public/index.html'))) failures.push('Missing public/index.html');
 

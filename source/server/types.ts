@@ -36,6 +36,9 @@ export interface GospelSong {
   theme?: string[];
   bibleReferences?: string[];
   fullLyrics: string;
+  syncedLyrics?: string;
+  hasSyncedLyrics?: boolean;
+  durationMs?: number;
   chordsLyrics?: string;
   sections?: {
     type: 'intro' | 'verse' | 'pre-chorus' | 'chorus' | 'bridge' | 'outro' | 'tag';
@@ -86,6 +89,8 @@ export interface SearchQuery {
 }
 
 export interface SearchResult {
+  hasSyncedLyrics?: boolean;
+  durationMs?: number;
   id: string;
   title: string;
   artist: string;

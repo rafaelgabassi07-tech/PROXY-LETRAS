@@ -45,7 +45,7 @@ function corsHeaders(headers) {
     const result = {
         'Content-Type': 'application/json; charset=utf-8',
         'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
-        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Proxy-Admin-Token, X-Lyrics-Client-Mode',
+        'Access-Control-Allow-Headers': 'Content-Type, Authorization, X-Requested-With, X-Proxy-Admin-Token, X-Lyrics-Client-Mode, X-Lyrics-Duration-Ms',
         'Cache-Control': 'no-store',
         Vary: 'Origin',
     };
@@ -373,12 +373,16 @@ export async function handleApiRequest(url, method, headers, body) {
                 queryParams.limit = Math.min(queryParams.limit, 12);
             }
             const clientMode = headerValue(headers, 'x-lyrics-client-mode').trim().toLowerCase();
-            const interactive = clientMode === 'interactive';
+            const player = clientMode === 'player';
+            const interactive = player || clientMode === 'interactive';
+            const rawDuration = Number(headerValue(headers, 'x-lyrics-duration-ms'));
+            const durationMs = player && Number.isSafeInteger(rawDuration) && rawDuration > 0 && rawDuration <= 86400000
+                ? rawDuration : undefined;
             // Registro de entrada separado do log de conclusão: se a plataforma interromper a
             // Function por timeout, o Vercel ainda mostrará que /search chegou ao runtime e em
             // qual modo. Não registra o texto pesquisado para preservar privacidade.
-            logger.info({ requestId, method: normalizedMethod, path: pathname, clientMode: interactive ? 'interactive' : 'full' }, 'proxy_request_start');
-            const result = await searchGospelSongs(queryParams, { interactive });
+            logger.info({ requestId, method: normalizedMethod, path: pathname, clientMode: player ? 'player' : interactive ? 'interactive' : 'full' }, 'proxy_request_start');
+            const result = await searchGospelSongs(queryParams, { interactive, player, durationMs });
             const latency = Date.now() - startTime;
             // 503 só é correto quando NENHUMA fonte remota conseguiu concluir a consulta.
             // Um provedor pode responder normalmente com zero resultados enquanto o outro falha;
@@ -394,7 +398,7 @@ export async function handleApiRequest(url, method, headers, body) {
                 upstreamLatencyMs: result.durationMs,
                 ip: requestIp(headers),
                 requestId,
-                queryParam: truncateLogValue({ ...queryParams }),
+                queryParam: player ? undefined : truncateLogValue({ ...queryParams }),
                 cached: result.cached,
                 cacheStatus: result.cacheStatus,
                 partial: result.partial,
@@ -451,7 +455,8 @@ export async function handleApiRequest(url, method, headers, body) {
                 return { status: 400, headers: responseHeaders, body: { success: false, code: 'VALIDATION_ERROR', error: zodIssueMessage(parsed.error) } };
             }
             const params = parsed.data;
-            const result = await getGospelSongLyrics(params);
+            const player = headerValue(headers, 'x-lyrics-client-mode').trim().toLowerCase() === 'player';
+            const result = await getGospelSongLyrics(params, { player });
             const latency = Date.now() - startTime;
             const status = result.song ? 200 : 404;
             recordLog({
@@ -462,14 +467,20 @@ export async function handleApiRequest(url, method, headers, body) {
                 latencyMs: latency,
                 ip: requestIp(headers),
                 requestId,
-                queryParam: truncateLogValue({ id: params.id, artist: params.artist, title: params.title, provider: params.provider }),
+                queryParam: player ? undefined : truncateLogValue({ id: params.id, artist: params.artist, title: params.title, provider: params.provider }),
                 cached: result.cached,
                 hasArtwork: Boolean(result.song?.imageUrl),
                 imageKind: result.song?.imageKind || null,
                 extractionMethod: result.song?.extractionMethod,
             });
-            return result.song
-                ? { status: 200, headers: responseHeaders, body: { success: true, provider: result.provider, cached: result.cached, latencyMs: latency, data: result.song } }
+            const song = result.song;
+            const data = player && song ? {
+                id: song.id, title: song.title, artist: song.artist, album: song.album,
+                source: song.source, durationMs: song.durationMs, hasSyncedLyrics: Boolean(song.syncedLyrics),
+                syncedLyrics: song.syncedLyrics, fullLyrics: song.fullLyrics,
+            } : song;
+            return song
+                ? { status: 200, headers: responseHeaders, body: { success: true, provider: result.provider, cached: result.cached, latencyMs: latency, data } }
                 : { status: 404, headers: responseHeaders, body: { success: false, code: 'LYRICS_NOT_FOUND', message: 'Letra não encontrada nas fontes disponíveis.', provider: result.provider, latencyMs: latency } };
         }
         if (pathname === '/api/proxy/lyrics/raw' && normalizedMethod === 'POST') {

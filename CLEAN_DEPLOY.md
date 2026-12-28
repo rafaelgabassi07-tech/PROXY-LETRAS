@@ -1,4 +1,4 @@
-# Proxy 2.11.6 — deploy limpo no Vercel
+# Proxy 2.12.0 — deploy limpo no Vercel
 
 Esta revisão não apaga arquivos durante o build. Todas as rotas públicas possuem Functions `.js` físicas e leves que delegam ao `api/index.js`.
 

@@ -10,9 +10,25 @@ import { fetchLrclibSong, fetchScrapedSong, fetchVagalumeSong, fetchVagalumeTrac
 const memoryCache = new LRUCache({
     max: 5000,
     ttlAutopurge: true,
-    updateAgeOnGet: true,
+    maxSize: 24 * 1024 * 1024,
+    sizeCalculation: (value, key) => Buffer.byteLength(key) + Buffer.byteLength(JSON.stringify(value)),
+    updateAgeOnGet: false,
 });
 const providerHealth = new Map();
+const inFlight = new Map();
+let generation = 0;
+
+// Same request in the same runtime shares one fetch. Never retain a settled promise.
+function share(key, load) {
+    const pending = inFlight.get(key);
+    if (pending) return pending;
+    if (inFlight.size >= 256) return load();
+    const work = Promise.resolve().then(load).finally(() => {
+        if (inFlight.get(key) === work) inFlight.delete(key);
+    });
+    inFlight.set(key, work);
+    return work;
+}
 const DEFAULT_SEARCH_BUDGET_MS = 7600;
 const DEFAULT_GET_BUDGET_MS = 8500;
 function searchBudgetMs() {
@@ -67,6 +83,8 @@ export function setInCache(key, data, kind = 'default') {
     memoryCache.set(key, data, { ttl: Math.max(30, ttlSeconds) * 1000 });
 }
 export function clearCache() {
+    generation++;
+    inFlight.clear();
     memoryCache.clear();
 }
 export function resetProviderHealth() {
@@ -78,7 +96,8 @@ export function getCacheStats() {
         maxEntries: getProxyConfig().cache.maxEntries,
         searchTtlSeconds: getProxyConfig().cache.searchTtlSeconds,
         lyricsTtlSeconds: getProxyConfig().cache.lyricsTtlSeconds,
-        keys: Array.from(memoryCache.keys()).slice(0, 50),
+        pending: inFlight.size,
+        bytes: memoryCache.calculatedSize,
     };
 }
 export function normalizeText(str) {
@@ -402,6 +421,12 @@ function resultIntentScore(result, params) {
                 score -= 18;
         }
     }
+    if (params.player && (!artist || artist === resultArtist)) {
+        const delta = params.durationMs && result.durationMs
+            ? Math.abs(result.durationMs - params.durationMs) : null;
+        if (delta !== null) score += delta <= 2500 ? 30 - delta / 500 : -22;
+        if (result.hasSyncedLyrics && (delta === null || delta <= 2500)) score += 12;
+    }
     if (result.imageUrl)
         score += 3;
     if (result.album)
@@ -424,8 +449,9 @@ function mergeResultMetadata(primary, candidate, params) {
         album: winner.album || other.album,
         imageUrl: winner.imageUrl || other.imageUrl,
         preview: betterPreview,
-        sourceUrl: winner.sourceUrl || other.sourceUrl,
-        providerRef: winner.providerRef || other.providerRef,
+        // An ID or URL must belong to the provider chosen for this result.
+        sourceUrl: winner.sourceUrl || (winner.source === other.source ? other.sourceUrl : undefined),
+        providerRef: winner.providerRef || (winner.source === other.source ? other.providerRef : undefined),
         theme: winner.theme?.length ? winner.theme : other.theme,
         lyricsVerified: Boolean(winner.lyricsVerified || other.lyricsVerified),
         sources,
@@ -437,7 +463,8 @@ function dedupeResults(results, params, limit) {
     for (const result of results) {
         if (!result.title?.trim())
             continue;
-        const key = resultIdentity(result);
+        const key = params.player && result.source === 'lrclib'
+            ? 'lrclib:' + result.providerRef : resultIdentity(result);
         const current = exact.get(key);
         exact.set(key, current ? mergeResultMetadata(current, result, params) : { ...result, sources: [result.source] });
     }
@@ -445,7 +472,14 @@ function dedupeResults(results, params, limit) {
     // participação no título) sem misturar músicas homônimas de artistas diferentes.
     const merged = [];
     for (const result of exact.values()) {
-        const index = merged.findIndex(current => sameSongConfidence(current, result) >= 0.90);
+        const index = merged.findIndex(current => {
+            if (params.player) {
+                if (current.source === 'lrclib' && result.source === 'lrclib') return false;
+                return normalizeText(current.artist) === normalizeText(result.artist) &&
+                    normalizeText(current.title) === normalizeText(result.title);
+            }
+            return sameSongConfidence(current, result) >= 0.90;
+        });
         if (index >= 0) merged[index] = mergeResultMetadata(merged[index], result, params);
         else merged.push(result);
     }
@@ -587,7 +621,8 @@ function songMatchesRequest(song, request) {
     const expectedTitle = normalizeText(request.title || '');
     const expectedArtist = normalizeText(request.artist || '');
     if (expectedTitle && expectedArtist) {
-        return sameSongConfidence({ title: request.title, artist: request.artist }, song) >= 0.68;
+        return diceSimilarity(song.artist || '', request.artist) >= 0.58 &&
+            diceSimilarity(song.title || '', request.title) >= 0.72;
     }
     if (expectedTitle) return diceSimilarity(song.title || '', request.title || '') >= 0.72;
     if (expectedArtist) return diceSimilarity(song.artist || '', request.artist || '') >= 0.58;
@@ -634,9 +669,19 @@ export async function searchGospelSongs(params, options = {}) {
         provider: String(params.provider || '').trim(),
         limit,
     };
-    const interactive = options?.interactive === true;
-    const cacheFlavor = interactive ? 'interactive' : 'full';
+    const player = options.player === true;
+    if (player) {
+        normalizedParams.player = true;
+        normalizedParams.durationMs = options.durationMs || 0;
+    }
+    const interactive = player || options?.interactive === true;
+    const cacheFlavor = player ? 'player' : interactive ? 'interactive' : 'full';
     const key = cacheKey('search-v12-artwork-fast', { ...normalizedParams, cacheFlavor });
+    const epoch = generation;
+    return share(key, () => resolveSearch({ startedAt, normalizedParams, key, limit, player, interactive, cacheFlavor, epoch }));
+}
+
+async function resolveSearch({ startedAt, normalizedParams, key, limit, player, interactive, cacheFlavor, epoch }) {
     const cached = getFromCache(key);
     if (cached && reusableSearchCacheEntry(cached))
         return { ...cached, cached: true, cacheStatus: 'hit' };
@@ -690,7 +735,8 @@ export async function searchGospelSongs(params, options = {}) {
             normalizedParams.artist,
             normalizedParams.title,
             limit,
-            Math.min(config.providers.lrclib.timeoutMs, budgetMs)
+            Math.min(config.providers.lrclib.timeoutMs, budgetMs),
+            player
         );
     };
 
@@ -821,6 +867,12 @@ export async function searchGospelSongs(params, options = {}) {
                 providersUsed.push(provider);
                 providersCompleted.push(provider);
                 results.push(...batch);
+                // Player requests can stop at a timed recording with the same title, artist and duration.
+                if (player && normalizedParams.title && normalizedParams.artist &&
+                    batch.some(row => row.hasSyncedLyrics && row.durationMs && normalizedParams.durationMs &&
+                        Math.abs(row.durationMs - normalizedParams.durationMs) <= 2500 &&
+                        normalizeText(row.title) === normalizeText(normalizedParams.title) &&
+                        normalizeText(row.artist) === normalizeText(normalizedParams.artist))) break;
                 // Não encerra a busca multi-provider só porque apareceu um único candidato forte.
                 // Isso causava listas de 1–4 sugestões: o primeiro catálogo acertava a música e o
                 // segundo provedor nem era consultado. Só economizamos a segunda chamada quando a
@@ -844,7 +896,7 @@ export async function searchGospelSongs(params, options = {}) {
     // LRCLIB não expõe capa. Quando a busca já encontrou a música, usa o próprio Vagalume
     // (segunda e única outra fonte ativa) somente para completar capa/álbum dos primeiros resultados.
     // A falha de mídia nunca derruba nem marca como parcial uma busca de letras bem-sucedida.
-    if (config.providers.vagalume.enabled && merged.some(item => !item.imageUrl || !item.album)) {
+    if (!player && config.providers.vagalume.enabled && merged.some(item => !item.imageUrl || !item.album)) {
         // Modo interativo volta a entregar arte, porém numa faixa de budget curta. A regressão
         // anterior removia totalmente o enriquecimento visual para ganhar latência. Agora usamos
         // no máximo ~1,3 s e poucos artistas, mantendo a pesquisa responsiva.
@@ -907,17 +959,17 @@ export async function searchGospelSongs(params, options = {}) {
         mediaProvider,
         artworkCount: merged.filter(item => Boolean(item.imageUrl)).length,
         mediaDeferred: interactive && merged.some(item => !item.imageUrl || !item.album),
-        clientMode: interactive ? 'interactive' : 'full',
+        clientMode: cacheFlavor,
         partial,
         durationMs: Date.now() - startedAt,
     };
     // Nunca cacheia falha parcial nem resultado vazio. Isso evita o padrão
     // cached:true + partial:true + resultCount:0 observado na Vercel.
     const cacheable = reusableSearchCacheEntry(response);
-    if (cacheable)
-        setInCache(key, response, 'search');
-    else
-        memoryCache.delete(key);
+    if (epoch === generation) {
+        if (cacheable) setInCache(key, response, 'search');
+        else memoryCache.delete(key);
+    }
     const cacheStatus = cacheable ? 'stored' : (partial ? 'bypass-partial' : 'bypass-empty');
     return { ...response, cached: false, cacheStatus };
 }
@@ -941,7 +993,7 @@ function localSong(params) {
         return songArtist.includes(artist);
     }) || null;
 }
-export async function getGospelSongLyrics(params) {
+export async function getGospelSongLyrics(params, options = {}) {
     const normalized = {
         id: params.id?.trim().slice(0, 200),
         artist: params.artist?.trim().slice(0, 120),
@@ -950,25 +1002,36 @@ export async function getGospelSongLyrics(params) {
         sourceUrl: params.sourceUrl?.trim().slice(0, 1200),
         providerRef: params.providerRef?.trim().slice(0, 200),
     };
-    const key = cacheKey('lyrics-v4-artwork-recovery', normalized);
+    const player = options.player === true;
+    const key = cacheKey('lyrics-v5-timed', { ...normalized, player });
+    const epoch = generation;
+    return share(key, () => resolveLyrics(normalized, key, player, epoch));
+}
+
+async function resolveLyrics(normalized, key, player, epoch) {
+    const remember = (id, value) => {
+        if (epoch === generation) setInCache(id, value, 'lyrics');
+    };
     const config = getProxyConfig();
     const cached = getFromCache(key);
     if (cached) {
         // Cache antigo/temporariamente incompleto não pode congelar a ausência de capa. Uma
         // reabertura faz nova tentativa visual curta sem refazer a letra inteira.
-        const recovered = await enrichSongVisualMetadata(cached, normalized, config, 1700);
+        const recovered = player ? cached : await enrichSongVisualMetadata(cached, normalized, config, 1700);
         if (recovered !== cached) {
-            setInCache(key, recovered, 'lyrics');
-            if (recovered.sourceUrl) setInCache(sourceLyricsCacheKey(recovered.sourceUrl), recovered, 'lyrics');
+            remember(key, recovered);
+            if (recovered.sourceUrl) remember(sourceLyricsCacheKey(recovered.sourceUrl), recovered);
         }
         return { song: recovered, provider: recovered.source, cached: true };
     }
     if (normalized.sourceUrl) {
         const sourceCached = getFromCache(sourceLyricsCacheKey(normalized.sourceUrl));
-        if (sourceCached) {
-            const recovered = await enrichSongVisualMetadata(sourceCached, normalized, config, 1700);
-            setInCache(key, recovered, 'lyrics');
-            if (recovered.sourceUrl) setInCache(sourceLyricsCacheKey(recovered.sourceUrl), recovered, 'lyrics');
+        if (sourceCached && songMatchesRequest(sourceCached, normalized) &&
+            (!normalized.providerRef || sourceCached.source !== 'lrclib' ||
+                sourceCached.id === 'lrclib-' + normalized.providerRef)) {
+            const recovered = player ? sourceCached : await enrichSongVisualMetadata(sourceCached, normalized, config, 1700);
+            remember(key, recovered);
+            if (recovered.sourceUrl) remember(sourceLyricsCacheKey(recovered.sourceUrl), recovered);
             return { song: recovered, provider: recovered.source, cached: true };
         }
     }
@@ -978,40 +1041,42 @@ export async function getGospelSongLyrics(params) {
         ? requestedProvider
         : 'multi-provider';
     const exactLocal = localSong(normalized);
-    if (exactLocal && (desiredProvider === 'multi-provider' || desiredProvider === 'built-in' || desiredProvider === 'database' || !normalized.sourceUrl)) {
+    if (exactLocal && (desiredProvider === 'built-in' || desiredProvider === 'database' ||
+        (desiredProvider === 'multi-provider' && !normalized.sourceUrl && !normalized.providerRef && songMatchesRequest(exactLocal, normalized)))) {
         const song = enrichSong(exactLocal);
-        setInCache(key, song, 'lyrics');
+        remember(key, song);
         return { song, provider: 'database', cached: false };
     }
     if (desiredProvider === 'built-in' || desiredProvider === 'database')
         return { song: null, provider: desiredProvider, cached: false };
 
     const deadline = Date.now() + getBudgetMs();
-    const saveSong = (rawSong, provider, overrideIdentity = true) => {
+    const saveSong = (rawSong, provider, overrideIdentity = !player) => {
         const song = enrichSong(overrideIdentity ? {
             ...rawSong,
             title: normalized.title || rawSong.title,
             artist: normalized.artist || rawSong.artist,
         } : rawSong);
-        setInCache(key, song, 'lyrics');
+        remember(key, song);
         if (song.sourceUrl)
-            setInCache(sourceLyricsCacheKey(song.sourceUrl), song, 'lyrics');
+            remember(sourceLyricsCacheKey(song.sourceUrl), { ...song, title: rawSong.title, artist: rawSong.artist });
         providerSucceeded(provider);
         return { song, provider, cached: false };
     };
 
     // Primeiro tenta exatamente a URL entregue pela pesquisa. Links antigos de Genius/custom
     // não são mais acessados; título+artista são recuperados pelas duas fontes ativas.
+    let triedLrcId = false;
     if (normalized.sourceUrl) {
-        const directSource = normalized.sourceUrl.includes('lrclib.net')
-            ? 'lrclib'
-            : normalized.sourceUrl.includes('vagalume.com.br')
-                ? 'vagalume'
-                : null;
-        if (directSource) {
+        const uri = URL.parse(normalized.sourceUrl);
+        const host = uri?.protocol === 'https:' ? uri.hostname : '';
+        const directSource = host === 'lrclib.net' ? 'lrclib'
+            : ['www.vagalume.com.br', 'vagalume.com.br'].includes(host) ? 'vagalume' : null;
+        if (directSource && config.providers[directSource].enabled && providerAvailable(directSource)) {
             try {
                 const directBudget = remainingBudget(deadline, 3300);
                 if (directBudget) {
+                    triedLrcId = directSource === 'lrclib' && Boolean(normalized.providerRef || normalized.id);
                     const directSong = directSource === 'lrclib'
                         ? await fetchLrclibSong(
                             config.providers.lrclib.baseUrl,
@@ -1052,7 +1117,8 @@ export async function getGospelSongLyrics(params) {
             normalized.title,
             Math.min(config.providers.lrclib.timeoutMs, lyricsBudget)
         );
-        if (!song) return null;
+        if (!song || !songMatchesRequest(song, normalized)) return null;
+        if (player) return song;
         // A letra LRCLIB não inclui capa. Usa uma janela visual independente e tolerante a
         // falhas; a resposta da letra continua válida mesmo se o Vagalume não enriquecer.
         const mediaBudget = remainingBudget(providerDeadline, 2600);
@@ -1119,6 +1185,7 @@ export async function getGospelSongLyrics(params) {
         ? ['vagalume', 'lrclib']
         : ['lrclib', 'vagalume'];
     for (const provider of providerPlan) {
+        if (provider === 'lrclib' && triedLrcId) continue;
         const budgetMs = remainingBudget(deadline, provider === providerPlan[0] ? 4500 : 3000);
         if (!budgetMs)
             break;
@@ -1126,9 +1193,8 @@ export async function getGospelSongLyrics(params) {
             const song = provider === 'vagalume'
                 ? await lookupVagalume(budgetMs)
                 : await lookupLrclib(budgetMs);
-            if (song)
-                return saveSong(song, provider);
-            providerFailed(provider);
+            if (song && songMatchesRequest(song, normalized)) return saveSong(song, provider);
+            // A valid negative lookup is not a provider failure.
         }
         catch {
             providerFailed(provider);

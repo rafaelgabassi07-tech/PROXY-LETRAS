@@ -1,6 +1,24 @@
-# Gospel Lyrics Proxy 2.11.6
+# Gospel Lyrics Proxy 2.12.0
 
-Backend privado da página **Letras** do Harpa & Bíblia, otimizado para Vercel Functions e para uma única caixa de busca capaz de receber título, artista ou trecho da letra.
+Serviço de letras do Harpa & Bíblia e do Sulco. A versão 2.12 preserva o texto simples e acrescenta sincronização quando o provedor publica os tempos. O código executado pelas Functions e pelo servidor local fica em server/*.js. A implantação não compila os arquivos TypeScript históricos.
+
+## Integração do player
+
+O modo player é opcional. Clientes antigos podem continuar enviando as mesmas requisições. O aplicativo informa os cabeçalhos abaixo nas rotas de busca e de leitura. Não é preciso cadastrar outra chave.
+
+| Cabeçalho | Uso |
+| --- | --- |
+| X-Lyrics-Client-Mode | player seleciona a resposta para o reprodutor e dispensa a pesquisa adicional de capas |
+| X-Lyrics-Duration-Ms | Duração da faixa em milissegundos na busca. Opcional, entre 1 e 86400000 |
+
+1. Envie título e artista por POST para /api/proxy/lyrics/search. Os resultados do LRCLIB podem incluir durationMs e hasSyncedLyrics. A lista preserva as diferentes gravações do mesmo artista e não inclui o texto sincronizado completo.
+2. A busca dá prioridade ao mesmo título e artista com duração compatível. Uma gravação sincronizada com diferença de até 2,5 segundos pode encerrar a busca sem consultar o segundo catálogo.
+3. Envie o identificador, o provedor e os dados do resultado escolhido por POST para /api/proxy/lyrics/get. O campo fullLyrics mantém o texto legível. O campo opcional syncedLyrics contém o LRC original, incluindo pausas e marcações por palavra disponíveis. O serviço não cria tempos artificiais.
+4. Use os tempos somente quando corresponderem à gravação. Em uma faixa sem marcação, mantenha o texto simples.
+
+Requisições idênticas simultâneas compartilham a mesma operação na instância. O cache separa perfis e durações, limita o espaço estimado dos dados a 24 MiB e mantém o prazo de expiração a partir da gravação. O painel de diagnóstico informa contagens sem exibir as chaves de busca. Na Vercel, as rotas administrativas exigem token. A leitura de requisições é interrompida quando excede 256 KiB.
+
+Execute npm run test:player para simular, sem conexão externa, duas gravações de durações diferentes e clientes simultâneos. A versão e os recursos ativos podem ser consultados em /api/health.
 
 ## Arquitetura atual
 

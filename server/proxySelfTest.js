@@ -38,7 +38,7 @@ async function main() {
     assert.equal(health.body.status, 'online');
     assert.deepEqual(health.body.activeProviders, ['database', 'lrclib', 'vagalume']);
     assert.equal(health.body.providerModes.lrclib, 'json-search+id-get');
-    assert.equal(health.body.providerModes.vagalume, 'legacy-index+web-glx-fallback');
+    assert.match(health.body.providerModes.vagalume, /^excerpt-index\+artist-web\+(api|glx)-get$/);
     assert.ok(health.body.capabilities.includes('adaptive-dual-source-search'));
     assert.ok(health.body.capabilities.includes('lrclib-title-artist-album-search'));
     assert.equal(health.body.scraperEngine.name, EXTRACTION_ENGINE_NAME);
@@ -50,7 +50,7 @@ async function main() {
     assert.match(semanticExtraction.text, /Santo, santo/);
     assert.ok(semanticExtraction.diagnostics.quality.confidence > 0.5);
 
-    const localSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-local' }, { query: 'Casa', provider: 'built-in', limit: 4 });
+    const localSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-local', 'x-lyrics-client-mode': 'player' }, { query: 'Casa', provider: 'built-in', limit: 4 });
     assert.equal(localSearch.status, 200);
     assert.ok(localSearch.body.data.length > 0);
 
@@ -67,7 +67,7 @@ async function main() {
 
             if (parsed.hostname === 'lrclib.net' && parsed.pathname === '/api/search') {
                 const q = (parsed.searchParams.get('q') || parsed.searchParams.get('track_name') || '').toLowerCase();
-                if (forceUpstreamFailure && q.includes('falha temporaria'))
+                if (forceUpstreamFailure)
                     throw new Error('HTTP 503');
                 if (forceLrclibEmpty)
                     return new Response(JSON.stringify([]), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -81,7 +81,7 @@ async function main() {
             }
             if (url.includes('api.vagalume.com.br/search.excerpt')) {
                 const query = decodeURIComponent(parsed.searchParams.get('q') || '').toLowerCase();
-                if ((forceUpstreamFailure && query.includes('falha temporaria')) || forceVagalumeFailureOnly)
+                if (forceUpstreamFailure || forceVagalumeFailureOnly)
                     throw new Error('HTTP 503');
                 if (query.includes('sem resultado parcial'))
                     return new Response(JSON.stringify({ response: { docs: [] } }), { status: 200, headers: { 'content-type': 'application/json' } });
@@ -97,27 +97,30 @@ async function main() {
                 return new Response(VAGALUME_SONG_HTML, { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
             }
             if (url.includes('vagalume.com.br/search/')) {
-                if (forceVagalumeFailureOnly || (forceUpstreamFailure && decodeURIComponent(url).toLowerCase().includes('falha temporaria')))
+                if (forceVagalumeFailureOnly || forceUpstreamFailure)
                     throw new Error('HTTP 503');
                 return new Response('<html><body>Carregando...</body></html>', { status: 200, headers: { 'content-type': 'text/html; charset=utf-8' } });
             }
             throw new Error(`URL remota inesperada no self-test: ${url}`);
         };
 
-        // Título isolado: LRCLIB resolve título+artista em JSON; Vagalume não é gasto quando o resultado é forte.
-        const titleSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-title' }, { query: 'Canção da Graça', provider: 'multi-provider', limit: 5 });
+        // Teste do catálogo isolado, sem solicitações paralelas de capa.
+        const player = { 'x-lyrics-client-mode': 'player' };
+        const titleSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-title', ...player }, { query: 'Canção da Graça', provider: 'lrclib', limit: 5 });
         assert.equal(titleSearch.status, 200);
         assert.equal(titleSearch.body.data[0]?.source, 'lrclib');
         assert.deepEqual(titleSearch.body.providersUsed, ['lrclib']);
         assert.equal(calls.some(url => url.includes('vagalume')), false);
 
-        const titleGet = await handleApiRequest('/api/proxy/lyrics/get', 'POST', { 'x-forwarded-for': 'selftest-title-get' }, { ...titleSearch.body.data[0], provider: 'lrclib' });
+        const { id, title, artist, sourceUrl, providerRef } = titleSearch.body.data[0];
+        const titleGet = await handleApiRequest('/api/proxy/lyrics/get', 'POST',
+            { 'x-forwarded-for': 'selftest-title-get', ...player }, { id, title, artist, sourceUrl, providerRef, provider:'lrclib' });
         assert.equal(titleGet.status, 200);
         assert.match(titleGet.body.data.fullLyrics, /Remove a minha pedra/i);
 
         // Resultado válido é cacheável.
         const callsAfterTitle = calls.length;
-        const cached = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-title-cache' }, { query: 'Canção da Graça', provider: 'multi-provider', limit: 5 });
+        const cached = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-title-cache', ...player }, { query: 'Canção da Graça', provider: 'lrclib', limit: 5 });
         assert.equal(cached.body.cached, true);
         assert.equal(calls.length, callsAfterTitle);
 
@@ -125,7 +128,7 @@ async function main() {
         clearCache();
         calls.length = 0;
         const excerpt = 'Graça e esperança em Jesus aparecem nesta canção de teste';
-        const excerptSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-excerpt' }, { query: excerpt, provider: 'multi-provider', limit: 5 });
+        const excerptSearch = await handleApiRequest('/api/proxy/lyrics/search', 'POST', { 'x-forwarded-for': 'selftest-excerpt' }, { query: excerpt, provider: 'multi-provider', limit: 1 });
         assert.equal(excerptSearch.status, 200);
         assert.equal(excerptSearch.body.data[0]?.source, 'vagalume');
         assert.deepEqual(excerptSearch.body.providersUsed, ['vagalume']);

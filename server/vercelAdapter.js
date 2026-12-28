@@ -15,12 +15,27 @@ async function parseRequestBody(request) {
     if (Number.isFinite(declaredLength) && declaredLength > MAX_JSON_BODY_BYTES) {
         throw Object.assign(new Error('Payload excede o limite permitido.'), { statusCode: 413 });
     }
-    const text = await request.text();
-    if (!text)
-        return undefined;
-    if (new TextEncoder().encode(text).byteLength > MAX_JSON_BODY_BYTES) {
-        throw Object.assign(new Error('Payload excede o limite permitido.'), { statusCode: 413 });
+    if (!request.body) return undefined;
+    const stream = request.body.getReader();
+    const decoder = new TextDecoder();
+    let bytes = 0;
+    let text = '';
+    try {
+        while (true) {
+            const { done, value } = await stream.read();
+            if (done) break;
+            bytes += value.byteLength;
+            if (bytes > MAX_JSON_BODY_BYTES) {
+                await stream.cancel().catch(() => {});
+                throw Object.assign(new Error('Payload excede o limite permitido.'), { statusCode: 413 });
+            }
+            text += decoder.decode(value, { stream: true });
+        }
+        text += decoder.decode();
+    } finally {
+        stream.releaseLock();
     }
+    if (!text) return undefined;
     const contentType = request.headers.get('content-type') || '';
     if (!contentType.toLowerCase().includes('application/json'))
         return text;

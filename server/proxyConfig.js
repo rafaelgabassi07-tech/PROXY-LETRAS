@@ -37,7 +37,7 @@ export const defaultProxyConfig = {
     security: {
         rawProxyEnabled: envBoolean('RAW_PROXY_ENABLED', false),
         rawProxyAllowedHosts: envList('RAW_PROXY_ALLOWED_HOSTS'),
-        allowLocalAdminWithoutToken: envBoolean('ALLOW_LOCAL_ADMIN_WITHOUT_TOKEN', true),
+        allowLocalAdminWithoutToken: !process.env.VERCEL && envBoolean('ALLOW_LOCAL_ADMIN_WITHOUT_TOKEN', true),
     },
     defaultProvider: 'multi-provider',
     providers: {
